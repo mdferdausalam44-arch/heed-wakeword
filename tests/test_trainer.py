@@ -69,10 +69,17 @@ def test_prototype_uses_only_designated_source_negatives(monkeypatch):
     positives, negatives = _clips(2), _clips(3)
     prototype_sources = [negatives[1]]
 
-    expected = log_mel(torch.stack(prototype_sources)).mean(dim=(0, 2))
-    full_mean = log_mel(torch.stack(negatives)).mean(dim=(0, 2))
+    original_log_mel = trainer.log_mel
+    expected = original_log_mel(torch.stack(prototype_sources)).mean(dim=(0, 2))
+    prototype_inputs = []
 
+    def track_log_mel(audio, *args, **kwargs):
+        prototype_inputs.append(audio.detach().clone())
+        return original_log_mel(audio, *args, **kwargs)
+
+    monkeypatch.setattr(trainer, "log_mel", track_log_mel)
     monkeypatch.setattr(trainer, "random_freq_warp", lambda mel: mel)
+
     cfg = trainer.TrainerConfig(
         batch_size=2,
         aug_positives_per_real=0,
@@ -88,9 +95,11 @@ def test_prototype_uses_only_designated_source_negatives(monkeypatch):
         prototype_negatives=prototype_sources,
     )
 
+    assert prototype_inputs
+    torch.testing.assert_close(
+        prototype_inputs[-1], torch.stack(prototype_sources)
+    )
     torch.testing.assert_close(prototype, expected, atol=1e-6, rtol=1e-5)
-    assert not torch.allclose(prototype, full_mean, atol=1e-6, rtol=1e-5)
-
 
 def test_generated_waveforms_are_released_after_extraction():
     dataset = trainer._MelDataset(label=0.0, batch_size=4)
