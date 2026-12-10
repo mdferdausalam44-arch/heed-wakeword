@@ -388,7 +388,20 @@ def create_app(workspace: Path | None = None) -> Flask:
         # recordings (speaker-locked) and we return a warning so the UI can say so.
         tts_warnings: list[str] = []
         tts_pos = int(data.get("tts_pos", 0))
-        kokoro_pos = int(data.get("kokoro_pos", 200))
+        kokoro_pos = int(data.get("kokoro_pos", 0))
+        wake_phrase = str(cfg_json.get("phrase", "")).strip()
+        has_bengali = any("\u0980" <= ch <= "\u09ff" for ch in wake_phrase)
+        if has_bengali:
+            if tts_pos > 0:
+                tts_warnings.append(
+                    "Piper positive TTS disabled: configured voice is English-oriented."
+                )
+                tts_pos = 0
+            if kokoro_pos > 0:
+                tts_warnings.append(
+                    "Kokoro positive TTS disabled: Bengali support is not verified."
+                )
+                kokoro_pos = 0
         if tts_pos > 0 and not is_piper_importable():
             tts_warnings.append("piper-tts is not installed, so Piper TTS "
                                 "positives were skipped (pip install piper-tts).")
@@ -411,6 +424,9 @@ def create_app(workspace: Path | None = None) -> Flask:
 
         cfg = TrainerConfig(
             phrase=cfg_json.get("phrase", ""),
+            val_split=float(data.get("val_split", 0.2)),
+            test_split=float(data.get("test_split", 0.2)),
+            min_recordings_per_class=int(data.get("min_recordings_per_class", 10)),
             epochs=int(data.get("epochs", 100)),
             aug_positives_per_real=int(data.get("aug_pos", 40)),
             aug_negatives_per_real=int(data.get("aug_neg", 25)),
@@ -431,7 +447,7 @@ def create_app(workspace: Path | None = None) -> Flask:
         )
 
         wake_lower = cfg.phrase.strip().lower()
-        if cfg.tts_positives > 0 and bool(data.get("auto_distractors", True)):
+        if cfg.tts_positives > 0 and not has_bengali and bool(data.get("auto_distractors", True)):
             from .tts import phonetic_neighbor_distractors
             extras: list[str] = list(data.get("extra_distractors") or [])
             for d in DEFAULT_NEAR_DISTRACTOR_PHRASES:
@@ -908,10 +924,10 @@ def create_app(workspace: Path | None = None) -> Flask:
                     "n_params": meta.get("n_params"),
                     "threshold": meta.get("threshold"),
                     "seconds": meta.get("seconds"),
-                    "user_voice_tpr": meta.get("user_voice_tpr"),
-                    "user_voice_fpr": meta.get("user_voice_fpr"),
-                    "n_user_positives_eval": meta.get("n_user_positives_eval"),
-                    "n_user_negatives_eval": meta.get("n_user_negatives_eval"),
+                    "test_tpr": meta.get("test_tpr"),
+                    "test_fpr": meta.get("test_fpr"),
+                    "n_test_positives": meta.get("n_test_positives"),
+                    "n_test_negatives": meta.get("n_test_negatives"),
                     "tts_positives_used": meta.get("tts_positives_used"),
                     "kokoro_positives_used": meta.get("kokoro_positives_used"),
                 })
@@ -2289,10 +2305,10 @@ async function refresh() {
   clipList($("#list-neg"), "negative", currentInfo.negatives);
 
   // train hint
-  const enough = currentInfo.positives.length >= 4 && currentInfo.negatives.length >= 4;
+  const enough = currentInfo.positives.length >= 10 && currentInfo.negatives.length >= 10;
   $("#train-btn").disabled = !enough;
   if (!enough) {
-    $("#train-status").textContent = "Record at least 4 of each to enable training.";
+    $("#train-status").textContent = "Record at least 10 positive and 10 negative clips to enable training.";
   } else if (currentInfo.has_model) {
     const m = currentInfo.model_info || {};
     const kokoroBit = (m.kokoro_positives_used > 0)
@@ -2301,21 +2317,20 @@ async function refresh() {
     const ttsBadge = (m.tts_positives_used > 0 || m.kokoro_positives_used > 0)
       ? `<span style="color:var(--ok);">TTS on (${m.tts_positives_used||0} Piper${kokoroBit}, ${m.tts_distractor_phrases||0} distractors)</span>`
       : `<span style="color:var(--danger);">TTS was OFF</span>`;
-    // User-voice-only metric - the most directly relevant gauge. Val acc is
-    // misleading (dominated by TTS samples); this one tells you "does the
-    // model trigger when YOU say it" from your training recordings.
-    let userVoiceBadge = "";
-    if (m.n_user_positives_eval > 0) {
-      const tpr = m.user_voice_tpr || 0;
-      const fpr = m.user_voice_fpr || 0;
+    // Independent held-out Test metrics, not training-voice metrics.
+    let testBadge = "";
+    if (m.n_test_positives > 0 && m.n_test_negatives > 0) {
+      const tpr = m.test_tpr || 0;
+      const fpr = m.test_fpr || 0;
       const tprColor = tpr >= 0.9 ? "var(--ok)" : tpr >= 0.6 ? "var(--warn, #f59e0b)" : "var(--danger)";
       const fprColor = fpr <= 0.1 ? "var(--ok)" : fpr <= 0.3 ? "var(--warn, #f59e0b)" : "var(--danger)";
-      userVoiceBadge = ` · <span style="color:${tprColor};">your voice TPR ${(tpr*100).toFixed(0)}%</span>` +
-                       ` <span style="color:${fprColor};">FPR ${(fpr*100).toFixed(0)}%</span>`;
+      testBadge = ` · <span>held-out Test (${m.n_test_positives}+ / ${m.n_test_negatives}-): </span>` +
+                  `<span style="color:${tprColor};">TPR ${(tpr*100).toFixed(0)}%</span>` +
+                  ` <span style="color:${fprColor};">FPR ${(fpr*100).toFixed(0)}%</span>`;
     }
     $("#train-status").innerHTML =
       `<span style="color:var(--ok);">model ready</span> · threshold ${(m.threshold||0).toFixed(2)} · ` +
-      `${m.n_params||"?"} params · trained in ${(m.seconds||0).toFixed(1)}s · ${ttsBadge}${userVoiceBadge}`;
+      `${m.n_params||"?"} params · trained in ${(m.seconds||0).toFixed(1)}s · ${ttsBadge}${testBadge}`;
   } else {
     $("#train-status").textContent = "";
   }
@@ -2905,8 +2920,9 @@ async function refreshModelsList() {
     for (const s of data.slots) {
       const sizeKb = (s.size_bytes / 1024).toFixed(1);
       const ts = new Date(s.mtime * 1000).toLocaleString();
-      const tpr = (s.user_voice_tpr != null) ? ` · your-voice TPR <b>${(s.user_voice_tpr*100).toFixed(0)}%</b>` : "";
-      const fpr = (s.user_voice_fpr != null) ? ` FPR <b>${(s.user_voice_fpr*100).toFixed(0)}%</b>` : "";
+      const hasTest = s.n_test_positives > 0 && s.n_test_negatives > 0;
+      const tpr = hasTest ? ` · Test TPR <b>${((s.test_tpr||0)*100).toFixed(0)}%</b>` : "";
+      const fpr = hasTest ? ` Test FPR <b>${((s.test_fpr||0)*100).toFixed(0)}%</b> (${s.n_test_positives}+/${s.n_test_negatives}-)` : "";
       const params = s.n_params ? ` · ${s.n_params} params` : "";
       const seconds = s.seconds ? ` · trained in ${s.seconds.toFixed(1)}s` : "";
       const badge = s.is_active

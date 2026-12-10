@@ -30,9 +30,29 @@ jobs:
         run: python -m pytest tests/ -q
 
       - name: Smoke test (synthetic train then eval, no mic, no TTS)
-        run: python -m heed.cli smoke
+        run: python -m heed.cli smoke --keep --out /tmp/heed_ci_smoke
 
-      - name: Preprocessing parity (Python vs JS)
+      - name: Export synthetic model and verify PyTorch vs ONNX
+        run: |
+          python -m heed.cli export /tmp/heed_ci_smoke/synthetic \
+            --output /tmp/heed_ci_smoke/onnx --no-int8 --no-tflite
+
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install ONNX Runtime for browser verification
+        run: |
+          cd examples/inference_browser
+          npm install --no-save --package-lock=false --no-audit --no-fund onnxruntime-node@1.31.1
+
+      - name: Preprocessing parity and required ONNX inference
+        env:
+          REQUIRE_ONNX: "1"
+          WAKE_ONNX_PATH: /tmp/heed_ci_smoke/onnx/wake.onnx
+          WAKE_JSON_PATH: /tmp/heed_ci_smoke/onnx/wake.json
         run: |
           cd examples/inference_browser
           node verify-preprocessing.mjs

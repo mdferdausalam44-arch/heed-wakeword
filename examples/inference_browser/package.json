@@ -1,4 +1,7 @@
 {
   "type": "module",
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "onnxruntime-node": "1.31.1"
+  }
 }

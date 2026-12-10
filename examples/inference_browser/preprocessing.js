@@ -14,9 +14,9 @@
 //              --> append to the 1-s filtered ring buffer
 //   computeMel():
 //              --> compute ONLY the STFT frames the new audio changed
-//                  (older frames carry over unchanged from the previous hop)
-//              --> mel projection (sparse matmul) + log
-//              --> CMN over the 101-frame buffer
+//              --> retain raw Mel power for cached frames
+//              --> apply current-window peak normalization in power domain
+//              --> log floor + CMN over the 101-frame buffer
 //              --> Float32Array[40 * 101] log-mel features for the ONNX model
 //
 // Why this is fast AND correct: the high-pass is CAUSAL (single-pass biquad
@@ -33,10 +33,10 @@
 // 25 ms analysis window (400 samples) is zero-padded to 512 and centered,
 // exactly as torch.stft(n_fft=512, win_length=400) does.
 //
-// Note on peak normalization: omitted at inference. CMN makes log-mel
-// invariant to any constant audio scaling (scaling audio by k adds 2·log(k) to
-// every log-mel bin uniformly across frames; CMN subtracts the per-bin mean
-// which absorbs that offset), so peak_normalize is a no-op here.
+// Peak normalization is applied per current 1-second window, after the energy
+// gate, matching heed.infer. Raw Mel powers are cached so a changing window
+// scale can be applied without repeating the FFT. The log floor is applied
+// AFTER scaling, exactly as in heed.audio.log_mel.
 
 import { PARAMS, FILTERS, HANN_WINDOW, MEL_FB_SPARSE } from "./filter-coeffs.js";
 
@@ -190,6 +190,8 @@ export class StreamingPreprocessor {
     this.filteredBuffer = new Float32Array(WINDOW_SAMPLES);
     // mel ring buffer, bin-major for cheap per-row ring-shift.
     this.melBuffer = new Float32Array(N_MELS * N_FRAMES);
+    this.melPowerBuffer = new Float64Array(N_MELS * N_FRAMES);
+    this._normalizationScale = 1.0;
     this.pendingSamples = 0;
     this.initialized = false;
     // Scratch
@@ -204,6 +206,8 @@ export class StreamingPreprocessor {
     this.cascade.reset();
     this.filteredBuffer.fill(0);
     this.melBuffer.fill(0);
+    this.melPowerBuffer.fill(0);
+    this._normalizationScale = 1.0;
     this.pendingSamples = 0;
     this.initialized = false;
   }
@@ -234,6 +238,16 @@ export class StreamingPreprocessor {
   /** Recompute the STFT frames touched since the last call, then CMN + emit.
    *  Returns the (40 × 101) log-mel Float32Array. */
   computeMel() {
+    // Match heed.audio.peak_normalize on the complete filtered 1-second window.
+    // The energy gate is evaluated by WakeWordDetector before this method.
+    let peak = 0;
+    for (let i = 0; i < this.filteredBuffer.length; i++) {
+      const v = Math.abs(this.filteredBuffer[i]);
+      if (v > peak) peak = v;
+    }
+    const target = Math.pow(10, -3.0 / 20.0);
+    this._normalizationScale = peak >= 1e-6 ? target / peak : 1.0;
+
     const nAdvance = Math.min(N_FRAMES, Math.floor(this.pendingSamples / HOP));
     this.pendingSamples -= nAdvance * HOP;
 
@@ -260,10 +274,12 @@ export class StreamingPreprocessor {
    *  filtered samples ⇒ immutable frames) and just shift position. */
   _shiftAndRecompute(nAdvance) {
     const mb = this.melBuffer;
+    const power = this.melPowerBuffer;
     for (let mi = 0; mi < N_MELS; mi++) {
       const base = mi * N_FRAMES;
-      // new column j ← old column (j + nAdvance)
+      // Shift both cached log-mel and raw Mel power by the same frame offset.
       mb.copyWithin(base, base + nAdvance, base + N_FRAMES);
+      power.copyWithin(base, base + nAdvance, base + N_FRAMES);
     }
     // Left edge always uses reflect padding → recompute.
     this._computeFrame(0);
@@ -297,25 +313,39 @@ export class StreamingPreprocessor {
       spec[k] = ar * ar + ai * ai; // power
     }
 
-    const mb = this.melBuffer;
+    const power = this.melPowerBuffer;
     for (let mi = 0; mi < N_MELS; mi++) {
       let acc = 0;
       const sparse = MEL_FB_SPARSE[mi];
       for (let p = 0; p < sparse.length; p++) acc += sparse[p][1] * spec[sparse[p][0]];
-      // torch: log(max(power, 1e-9))
-      mb[mi * N_FRAMES + i] = Math.log(acc > 1e-9 ? acc : 1e-9);
+      // Keep raw Mel power; normalization and log floor are applied later.
+      power[mi * N_FRAMES + i] = acc;
     }
   }
 
   /** CMN per mel bin across the 101 frames, emit channels-first. */
   _cmnAndEmit() {
-    const mb = this.melBuffer, out = this._output;
+    const mb = this.melBuffer;
+    const power = this.melPowerBuffer;
+    const out = this._output;
+    const scale2 = this._normalizationScale * this._normalizationScale;
+
     for (let mi = 0; mi < N_MELS; mi++) {
       const base = mi * N_FRAMES;
       let sum = 0;
-      for (let f = 0; f < N_FRAMES; f++) sum += mb[base + f];
+
+      // Reapply the current window scale to cached powers before the log floor.
+      for (let f = 0; f < N_FRAMES; f++) {
+        const normalizedPower = power[base + f] * scale2;
+        const value = Math.log(normalizedPower > 1e-9 ? normalizedPower : 1e-9);
+        mb[base + f] = value;
+        sum += value;
+      }
+
       const mean = sum / N_FRAMES;
-      for (let f = 0; f < N_FRAMES; f++) out[base + f] = mb[base + f] - mean;
+      for (let f = 0; f < N_FRAMES; f++) {
+        out[base + f] = mb[base + f] - mean;
+      }
     }
     return out;
   }

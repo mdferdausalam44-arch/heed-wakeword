@@ -50,6 +50,8 @@ class TrainerConfig:
     prototype_alpha_range: tuple[float, float] = (0.0, 0.3)
     prototype_apply_prob: float = 0.5
     val_split: float = 0.2
+    test_split: float = 0.2
+    min_recordings_per_class: int = 10
     seed: int = 42
     threshold_target_fpr: float = 0.01
     # TTS augmentation (optional; needs `pip install piper-tts` + voice download).
@@ -153,6 +155,10 @@ class TrainingArtifact:
     user_voice_fpr: float = 0.0
     n_user_positives_eval: int = 0
     n_user_negatives_eval: int = 0
+    test_tpr: float = 0.0
+    test_fpr: float = 0.0
+    n_test_positives: int = 0
+    n_test_negatives: int = 0
     history: list[dict] = field(default_factory=list)
 
 
@@ -224,13 +230,14 @@ class _MelDataset(Dataset):
                 self.chunks.append(log_mel(torch.stack(self.pending)))
             self.pending.clear()
 
-    def finish(self) -> None:
+    def finish(self, apply_freq_warp: bool = True) -> None:
         self._flush()
-        # Apply VTLP after all waveform augmentation so batching does not
-        # change the random draws used to generate the augmented audio.
-        for chunk in self.chunks:
-            for mel in chunk:
-                mel.copy_(random_freq_warp(mel))
+        # Apply VTLP only to training data. Validation/Test must remain
+        # deterministic and represent the original, unaugmented recordings.
+        if apply_freq_warp:
+            for chunk in self.chunks:
+                for mel in chunk:
+                    mel.copy_(random_freq_warp(mel))
 
     def __len__(self) -> int:
         return self.n_clips
@@ -248,6 +255,7 @@ def _build_dataset(
     log_fn=print,
     tts_cache_dir: Path | None = None,
     rir_pool: list[torch.Tensor] | None = None,
+    prototype_negatives: list[torch.Tensor] | None = None,
 ) -> tuple[_MelDataset, _MelDataset, torch.Tensor]:
     """Expand clips with augmentation, extracting mel features in small batches.
 
@@ -535,13 +543,19 @@ def _build_dataset(
     augmented_pos.finish()
     augmented_neg.finish()
 
-    # Speaker prototype: mean across original (un-augmented) negative recordings
+    # Speaker prototype uses the designated original negative recordings.
+    # By default, preserve the historical behavior for direct callers/tests.
+    # Production training passes source-only Train negatives here, excluding
+    # ambient and synthetic silence clips added to the training dataset.
+    prototype_sources = negatives if prototype_negatives is None else prototype_negatives
+    if not prototype_sources:
+        raise ValueError("prototype_negatives must contain at least one recording")
     # Sum over batches and divide by the total frame count, including a short
     # final batch. Stacking all originals can also exhaust RAM on large sets.
     prototype = torch.zeros(N_MELS)
     n_frames = 0
-    for start in range(0, len(negatives), cfg.batch_size):
-        orig_mels = log_mel(torch.stack(negatives[start:start + cfg.batch_size]))
+    for start in range(0, len(prototype_sources), cfg.batch_size):
+        orig_mels = log_mel(torch.stack(prototype_sources[start:start + cfg.batch_size]))
         prototype += orig_mels.sum(dim=(0, 2))
         n_frames += orig_mels.shape[0] * orig_mels.shape[2]
     if n_frames:
@@ -647,6 +661,86 @@ def _calibrate_threshold(
     return threshold, tpr
 
 
+def _load_source_clips(directory: str | Path) -> list[tuple[Path, torch.Tensor]]:
+    """Load prepared clips while retaining each original WAV's identity."""
+    from .audio import load_wav
+
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
+
+    clips: list[tuple[Path, torch.Tensor]] = []
+    for path in sorted(directory.glob("*.wav")):
+        try:
+            clips.append((path.resolve(), prepare_clip(load_wav(path))))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] skipping {path}: {exc}")
+    return clips
+
+
+def _split_source_clips(
+    positives: list[tuple[Path, torch.Tensor]],
+    negatives: list[tuple[Path, torch.Tensor]],
+    val_frac: float = 0.2,
+    test_frac: float = 0.2,
+    seed: int = 42,
+    min_per_class: int = 10,
+) -> tuple[
+    list[tuple[Path, torch.Tensor]], list[tuple[Path, torch.Tensor]],
+    list[tuple[Path, torch.Tensor]], list[tuple[Path, torch.Tensor]],
+    list[tuple[Path, torch.Tensor]], list[tuple[Path, torch.Tensor]],
+]:
+    """Stratified, deterministic split of original WAV sources before augmentation."""
+    if not 0 < val_frac < 1 or not 0 < test_frac < 1 or val_frac + test_frac >= 1:
+        raise ValueError("val_frac and test_frac must be positive and sum to less than 1")
+
+    for label, clips in (("positive", positives), ("negative", negatives)):
+        if len(clips) < min_per_class:
+            raise ValueError(
+                f"need at least {min_per_class} original {label} WAV recordings; "
+                f"found {len(clips)}"
+            )
+
+    def split_one(clips, class_seed):
+        items = list(clips)
+        random.Random(class_seed).shuffle(items)
+        n_val = max(1, int(len(items) * val_frac))
+        n_test = max(1, int(len(items) * test_frac))
+        n_train = len(items) - n_val - n_test
+        if n_train < 1:
+            raise ValueError("not enough source recordings for Train/Validation/Test")
+        return items[:n_train], items[n_train:n_train + n_val], items[n_train + n_val:]
+
+    p_train, p_val, p_test = split_one(positives, seed)
+    n_train, n_val, n_test = split_one(negatives, seed + 1)
+
+    # A source WAV must occur in exactly one partition.
+    for label, groups in (
+        ("positive", (p_train, p_val, p_test)),
+        ("negative", (n_train, n_val, n_test)),
+    ):
+        seen = set()
+        for group in groups:
+            ids = {str(path) for path, _ in group}
+            if seen.intersection(ids):
+                raise RuntimeError(f"{label} source leakage detected between partitions")
+            seen.update(ids)
+
+    return p_train, n_train, p_val, n_val, p_test, n_test
+
+
+
+def _build_eval_dataset(
+    clips: list[torch.Tensor], label: float, batch_size: int,
+) -> _MelDataset:
+    """Build an evaluation dataset from original clips without augmentation."""
+    dataset = _MelDataset(label=label, batch_size=batch_size)
+    for clip in clips:
+        dataset.append(clip)
+    dataset.finish(apply_freq_warp=False)
+    return dataset
+
+
 def train_wake_word(
     positive_dir: str | Path,
     negative_dir: str | Path,
@@ -667,13 +761,31 @@ def train_wake_word(
 
     device = _resolve_device(cfg.device, log_fn)
 
-    positives = load_dir_clips(positive_dir)
-    negatives = load_dir_clips(negative_dir)
-    if not positives:
-        raise RuntimeError(f"no positive .wav files found in {positive_dir}")
-    if not negatives:
-        raise RuntimeError(f"no negative .wav files found in {negative_dir}")
-    log_fn(f"loaded {len(positives)} positives, {len(negatives)} negatives")
+    positive_sources = _load_source_clips(positive_dir)
+    negative_sources = _load_source_clips(negative_dir)
+    if not positive_sources:
+        raise RuntimeError(f"no readable positive .wav files found in {positive_dir}")
+    if not negative_sources:
+        raise RuntimeError(f"no readable negative .wav files found in {negative_dir}")
+
+    (p_train, n_train, p_val, n_val, p_test, n_test) = _split_source_clips(
+        positive_sources, negative_sources,
+        val_frac=cfg.val_split,
+        test_frac=cfg.test_split,
+        seed=cfg.seed,
+        min_per_class=cfg.min_recordings_per_class,
+    )
+    positives = [clip for _, clip in p_train]
+    negatives = [clip for _, clip in n_train]
+    val_positives = [clip for _, clip in p_val]
+    val_negatives = [clip for _, clip in n_val]
+    test_positives = [clip for _, clip in p_test]
+    test_negatives = [clip for _, clip in n_test]
+    log_fn(
+        f"source recordings: Train {len(p_train)}+{len(n_train)}, "
+        f"Validation {len(p_val)}+{len(n_val)}, "
+        f"Test {len(p_test)}+{len(n_test)}"
+    )
 
     if cfg.tts_positives > 0:
         msg = (f"TTS: ON - {cfg.tts_positives} Piper positives + "
@@ -767,15 +879,25 @@ def train_wake_word(
         tts_cache_dir=tts_cache_dir if any_tts else None,
         noise_pool=noise_pool,
         rir_pool=rir_pool,
+        prototype_negatives=[clip for _, clip in n_train],
     )
     log_fn(f"  → {len(positive_data)} positive frames, "
            f"{len(negative_data)} negative frames, "
            f"mel shape {tuple(positive_data[0][0].shape)}")
 
-    dataset = ConcatDataset([positive_data, negative_data])
-    train_data, val_data = _split(dataset, cfg.val_split, cfg.seed)
+    # Only Train sources enter the augmentation/training pipeline.
+    train_data = ConcatDataset([positive_data, negative_data])
+    val_data = ConcatDataset([
+        _build_eval_dataset(val_positives, 1.0, cfg.batch_size),
+        _build_eval_dataset(val_negatives, 0.0, cfg.batch_size),
+    ])
+    test_data = ConcatDataset([
+        _build_eval_dataset(test_positives, 1.0, cfg.batch_size),
+        _build_eval_dataset(test_negatives, 0.0, cfg.batch_size),
+    ])
     train_loader = DataLoader(train_data, batch_size=cfg.batch_size, shuffle=True)
     val_loader = DataLoader(val_data, batch_size=cfg.batch_size)
+    test_loader = DataLoader(test_data, batch_size=cfg.batch_size)
 
     size_presets = {
         "small":  {"channels": 32, "n_blocks": 3},
@@ -868,99 +990,29 @@ def train_wake_word(
     log_fn(f"calibrated threshold = {threshold:.3f} "
            f"(TPR={tpr_at_fpr:.2f} at FPR={cfg.threshold_target_fpr:.2f})")
 
-    # User-voice-only evaluation + threshold recalibration.
-    # The val-set calibration above is dominated by TTS samples (hundreds of
-    # synthesized voices) and produces a threshold tuned to those. The user
-    # only cares about whether the model triggers on THEIR voice. So: score
-    # the user's raw positive_*.wav and negative_*.wav, then sweep candidate
-    # thresholds and pick the one that maximizes user-F1 with TPR ≥ 0.9.
-    # Falls back to the val-calibrated threshold if too few user clips.
-    user_tpr, user_fpr = 0.0, 0.0
-    n_user_pos_eval, n_user_neg_eval = 0, 0
-    try:
-        from .audio import load_wav as _load_wav, prepare_clip as _prep, log_mel as _log_mel
-        model_cpu_for_eval = model.cpu()
-        model_cpu_for_eval.eval()
-        pos_scores: list[float] = []
-        neg_scores: list[float] = []
-        for wp in sorted(Path(positive_dir).glob("*.wav")):
-            try:
-                clip = _prep(_load_wav(wp))
-                with torch.no_grad():
-                    pos_scores.append(float(torch.sigmoid(
-                        model_cpu_for_eval(_log_mel(clip))).item()))
-            except Exception:
-                continue
-        for wn in sorted(Path(negative_dir).glob("*.wav")):
-            try:
-                clip = _prep(_load_wav(wn))
-                with torch.no_grad():
-                    neg_scores.append(float(torch.sigmoid(
-                        model_cpu_for_eval(_log_mel(clip))).item()))
-            except Exception:
-                continue
-        n_user_pos_eval = len(pos_scores)
-        n_user_neg_eval = len(neg_scores)
-
-        # Threshold calibration via MAX-MARGIN in the gap. The previous logic
-        # picked the lowest threshold satisfying TPR≥0.9 + F1=optimal - but
-        # with a clean gap between user negatives and positives, MANY
-        # thresholds tie on F1 and we'd pick the lowest. That's exactly wrong
-        # for streaming inference, where probs are noisier and frequently
-        # ride into the lower part of the gap on non-speech audio.
-        #
-        # Better: pick a threshold that sits 70% of the way from max_neg
-        # toward min_passing_pos. That maximizes the false-trigger margin
-        # while still leaving ~30% of the gap on the positive side as
-        # safety for streaming-induced positive-score variation.
-        if n_user_pos_eval >= 3 and n_user_neg_eval >= 3:
-            val_threshold = threshold
-            sorted_pos = sorted(pos_scores)
-            # The lowest TPR-passing positive (we accept losing the bottom 10%
-            # so we don't get pinned by a single weak recording)
-            n_pos_to_keep = max(1, int(n_user_pos_eval * 0.9))
-            min_passing_pos = sorted_pos[-n_pos_to_keep]
-            max_neg = max(neg_scores) if neg_scores else 0.0
-
-            if min_passing_pos > max_neg:
-                # Clean gap - push threshold 70% toward positives
-                new_threshold = max_neg + 0.7 * (min_passing_pos - max_neg)
-                # Snap to a reasonable resolution and clamp to safe range
-                new_threshold = float(min(max(round(new_threshold, 3), 0.30), 0.90))
-                # Sanity check: at this threshold, compute actual TPR/FPR
-                tp = sum(1 for s in pos_scores if s > new_threshold)
-                fp = sum(1 for s in neg_scores if s > new_threshold)
-                tpr_check = tp / n_user_pos_eval
-                fpr_check = fp / n_user_neg_eval
-                if tpr_check >= 0.85:  # safety: don't pick something that breaks recall
-                    threshold = new_threshold
-                    log_fn(f"user-voice threshold: val-calibrated={val_threshold:.3f} "
-                           f"→ max-margin={threshold:.3f}  "
-                           f"(max_neg={max_neg:.3f}, min_pos@TPR≥0.9={min_passing_pos:.3f}, "
-                           f"TPR={tpr_check:.2f} FPR={fpr_check:.2f})")
-                else:
-                    log_fn(f"  ⚠ max-margin threshold {new_threshold:.3f} would "
-                           f"drop TPR to {tpr_check:.2f}; keeping val threshold")
-            else:
-                # Overlap - no clean gap exists. The model isn't reliably
-                # discriminating; warn loudly. Keep val threshold.
-                log_fn(f"  ⚠ user-voice positive/negative overlap "
-                       f"(max_neg={max_neg:.3f} ≥ min_pos@TPR≥0.9={min_passing_pos:.3f}) "
-                       f"- model can't separate your voice from your negatives. "
-                       f"Record more positives with variation, or more hard negatives.")
-
-        # Final metrics at the chosen threshold
-        pos_hits = sum(1 for s in pos_scores if s > threshold)
-        neg_hits = sum(1 for s in neg_scores if s > threshold)
-        user_tpr = pos_hits / max(1, n_user_pos_eval)
-        user_fpr = neg_hits / max(1, n_user_neg_eval)
-        log_fn(f"user-voice eval @ threshold={threshold:.3f}: "
-               f"TPR={user_tpr:.2f} ({pos_hits}/{n_user_pos_eval}) "
-               f"FPR={user_fpr:.2f} ({neg_hits}/{n_user_neg_eval})  "
-               f"← directly measures 'does it trigger on YOU?'")
-        model = model_cpu_for_eval
-    except Exception as exc:
-        log_fn(f"  [warn] user-voice eval failed: {type(exc).__name__}: {exc}")
+    # Independent Test evaluation. The threshold is already fixed by
+    # Validation and MUST NOT be recalibrated using Test recordings.
+    model.eval()
+    test_logits, test_y = _validation_logits(model, test_loader, device)
+    test_probs = torch.sigmoid(test_logits)
+    test_predictions = test_probs > threshold
+    test_tpr = float(
+        (test_predictions[test_y == 1].float().mean())
+    )
+    test_fpr = float(
+        (test_predictions[test_y == 0].float().mean())
+    )
+    n_test_pos = len(test_positives)
+    n_test_neg = len(test_negatives)
+    log_fn(
+        f"independent Test @ fixed threshold={threshold:.3f}: "
+        f"TPR={test_tpr:.2f} ({int(test_predictions[test_y == 1].sum())}/{n_test_pos}), "
+        f"FPR={test_fpr:.2f} ({int(test_predictions[test_y == 0].sum())}/{n_test_neg})"
+    )
+    log_fn(
+        "Test metrics are based on held-out original WAVs; "
+        "small test sets provide limited statistical confidence."
+    )
 
     # Save model + metadata (always to CPU for portability)
     model = model.cpu()
@@ -981,6 +1033,14 @@ def train_wake_word(
         "channels": preset["channels"],
         "n_blocks": preset["n_blocks"],
         "model_size": cfg.model_size,
+        "source_split": {
+            "train_positives": len(p_train),
+            "train_negatives": len(n_train),
+            "validation_positives": len(p_val),
+            "validation_negatives": len(n_val),
+            "test_positives": len(p_test),
+            "test_negatives": len(n_test),
+        },
     }
     torch.save(payload, output_path)
 
@@ -990,8 +1050,8 @@ def train_wake_word(
         train_loss_final=history[-1]["train_loss"],
         val_accuracy=history[-1]["val_acc"],
         val_tpr_at_target_fpr=tpr_at_fpr,
-        n_positives_real=len(positives),
-        n_negatives_real=len(negatives),
+        n_positives_real=len(positive_sources),
+        n_negatives_real=len(negative_sources),
         n_positives_aug=len(positive_data),
         n_negatives_aug=len(negative_data),
         n_params=n_params,
@@ -999,10 +1059,10 @@ def train_wake_word(
         tts_positives_used=cfg.tts_positives,
         tts_distractor_phrases=len(cfg.tts_negative_phrases),
         kokoro_positives_used=cfg.kokoro_positives,
-        user_voice_tpr=user_tpr,
-        user_voice_fpr=user_fpr,
-        n_user_positives_eval=n_user_pos_eval,
-        n_user_negatives_eval=n_user_neg_eval,
+        test_tpr=test_tpr,
+        test_fpr=test_fpr,
+        n_test_positives=n_test_pos,
+        n_test_negatives=n_test_neg,
         history=history,
     )
 

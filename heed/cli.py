@@ -175,6 +175,15 @@ def record(name: str, kind: str, count: int, duration: float) -> None:
               help="Augmented copies per real negative.")
 @click.option("--target-fpr", default=0.01, type=float,
               help="Calibrate threshold for <= this FPR on validation negatives.")
+@click.option("--val-split", default=0.2,
+              type=click.FloatRange(min=0.01, max=0.8),
+              help="Fraction of original recordings reserved for Validation.")
+@click.option("--test-split", default=0.2,
+              type=click.FloatRange(min=0.01, max=0.8),
+              help="Fraction of original recordings reserved for held-out Test.")
+@click.option("--min-recordings-per-class", default=10,
+              type=click.IntRange(min=3),
+              help="Minimum original recordings required per class.")
 @click.option("--tts-pos", default=0, type=int,
               help="Number of multi-speaker Piper TTS positives to synthesize. "
                    "Requires piper-tts + downloaded voice. 0 disables.")
@@ -202,13 +211,31 @@ def record(name: str, kind: str, count: int, duration: float) -> None:
                    "medium (~27K) and large (~60K) give more discriminative "
                    "capacity at the cost of disk/compute (still tiny).")
 def train(name: str, epochs: int, batch_size: int, aug_pos: int,
-          aug_neg: int, target_fpr: float, tts_pos: int,
-          tts_neg: tuple[str, ...], tts_neg_count: int,
+          aug_neg: int, target_fpr: float, val_split: float,
+          test_split: float, min_recordings_per_class: int,
+          tts_pos: int, tts_neg: tuple[str, ...], tts_neg_count: int,
           auto_distractors: bool, kokoro_pos: int,
           force_regenerate_tts: bool, model_size: str) -> None:
     """Train a tiny wake-word model from recorded clips."""
     project = _project_path(name)
     cfg_json = _read_config(project)
+
+    wake_phrase = str(cfg_json.get("phrase", "")).strip()
+    has_bengali = any("\u0980" <= ch <= "\u09ff" for ch in wake_phrase)
+    if has_bengali:
+        if tts_pos > 0:
+            click.echo(
+                "Warning: disabling Piper positive TTS for Bengali wake phrase; "
+                "use real Bengali recordings for positive samples."
+            )
+            tts_pos = 0
+        if kokoro_pos > 0:
+            click.echo(
+                "Warning: disabling Kokoro positive TTS for Bengali wake phrase; "
+                "use real Bengali recordings for positive samples."
+            )
+            kokoro_pos = 0
+
     pos_dir = project / "positive"
     neg_dir = project / "negative"
     if not any(pos_dir.glob("*.wav")):
@@ -238,8 +265,8 @@ def train(name: str, epochs: int, batch_size: int, aug_pos: int,
             )
 
     distractor_phrases = list(tts_neg)
-    wake_phrase_lower = cfg_json.get("phrase", "").strip().lower()
-    if tts_pos > 0 and auto_distractors:
+    wake_phrase_lower = wake_phrase.lower()
+    if tts_pos > 0 and auto_distractors and not has_bengali:
         from .tts import DEFAULT_NEAR_DISTRACTOR_PHRASES, phonetic_neighbor_distractors
         for d in DEFAULT_NEAR_DISTRACTOR_PHRASES:
             if d.lower() == wake_phrase_lower:
@@ -263,6 +290,9 @@ def train(name: str, epochs: int, batch_size: int, aug_pos: int,
         aug_positives_per_real=aug_pos,
         aug_negatives_per_real=aug_neg,
         threshold_target_fpr=target_fpr,
+        val_split=val_split,
+        test_split=test_split,
+        min_recordings_per_class=min_recordings_per_class,
         tts_positives=tts_pos,
         tts_negative_phrases=distractor_phrases,
         tts_negatives_per_phrase=tts_neg_count,
