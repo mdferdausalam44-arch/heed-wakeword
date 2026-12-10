@@ -28,7 +28,7 @@ jobs:
           pip install -e ".[export,dev]"
 
       - name: Diagnostic NumPy/SciPy versions (Python 3.12 only)
-        if: matrix.python-version == "3.12"
+        if: matrix.python-version == '3.12'
         run: python -m pip install "numpy==2.4.6" "scipy==1.17.1"
 
       - name: Unit tests
